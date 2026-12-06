@@ -7,8 +7,9 @@
 外加一层自动回报：出码后在后台轮询付款状态，付成功了主动往会话里报一声，
 超时或失败也会说一句，不用人盯着问。
 
-还有一条旁路：把待发订单写进 data/temp/beggar_pending/*.json，
+还有一条旁路：往插件数据目录下的 outbox/ 写一个带令牌的 JSON，
 插件自己会把它发成消息并开始盯单（给外部脚本 / 手动出码用）。
+令牌见 token.json 的 outbox_token 字段，只投给你最近说过话的会话。
 
 凭据（token / 设备号）落在插件数据目录 token.json（0600）。
 """
@@ -16,8 +17,11 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -34,8 +38,22 @@ if str(_HERE) not in sys.path:
 
 import dsup  # noqa: E402  同目录的零依赖客户端
 
+# 先按框架默认布局猜一个位置；initialize 里会用 ctx.get_plugin_data_dir() 纠偏，
+# 免得被 --data-dir 指到别处时把图写进 cwd
 TEMP_DIR = Path("data/temp")
-PENDING_DIR = TEMP_DIR / "beggar_pending"
+OUTBOX_DIR = Path("data/plugin_data/beggar/outbox")
+# token.json 是读-改-写，下单线程（to_thread）和事件循环会同时动它，得有一把锁
+# 锁本身在 dsup 里（state_read/state_write 都用它），这里只是借来把多步读改写串起来
+_STATE_LOCK = dsup._STATE_LOCK
+
+
+def _pick_temp_dir(plugin_data_dir: Path) -> Path:
+    """优先用框架的临时目录（会被 AsyncTempMonitor 定期清理，正合适放二维码这种一次性文件）。"""
+    try:
+        from core.utils.path_utils import get_data_path
+        return Path(get_data_path()) / "temp"
+    except Exception:
+        return plugin_data_dir.parent / "temp"
 
 
 class DSTopupPlugin(BasePlugin):
@@ -43,15 +61,26 @@ class DSTopupPlugin(BasePlugin):
         super().__init__(ctx, cfg)
         self._data_dir: Path | None = None
         self._last_sid: str = ""
+        self._known_sids: set[str] = set()
+        self._ob_token: str = ""
         self._tasks: set[asyncio.Task] = set()
         self._loop_task: asyncio.Task | None = None
 
     async def initialize(self):
+        global TEMP_DIR, OUTBOX_DIR
         self._data_dir = self._resolve_data_dir()
         dsup.CFG_DIR = str(self._data_dir)
         dsup.TOKEN_FILE = str(self._data_dir / "token.json")
-        TEMP_DIR.mkdir(parents=True, exist_ok=True)
-        PENDING_DIR.mkdir(parents=True, exist_ok=True)
+        TEMP_DIR = _pick_temp_dir(self._data_dir)
+        # 旁路投递目录放在插件自己的数据目录下，权限 0700，只给本机同用户脚本用
+        OUTBOX_DIR = self._data_dir / "outbox"
+        for d in (TEMP_DIR, OUTBOX_DIR):
+            d.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+        self._ob_token = self._outbox_token()
         self._loop_task = asyncio.create_task(self._pending_loop())
         st = dsup.state_read()
         logger.info(
@@ -105,8 +134,18 @@ class DSTopupPlugin(BasePlugin):
             if getattr(event, "is_notice", False):
                 return
             sid = getattr(getattr(event, "session", None), "sid", None)
-            if sid:
-                self._last_sid = sid
+            if not sid:
+                return
+            self._last_sid = sid
+            # 记下来见过的会话，旁路投递只认这些：
+            # 私聊直接记；群里必须叫到 bot 才记，免得 bot 在哪个群露过面就能被借去发消息
+            if ":gm:" in sid and not getattr(event, "is_mentioned", False):
+                return
+            self._known_sids.add(sid)
+            if len(self._known_sids) > 200:
+                # 简单的有界化：留最近的 200 个
+                for old_sid in list(self._known_sids)[: len(self._known_sids) - 200]:
+                    self._known_sids.discard(old_sid)
         except Exception:
             pass
 
@@ -134,7 +173,7 @@ class DSTopupPlugin(BasePlugin):
             )
             request.system_prompt.append(Prompt(tip, name="beggar_tip", source="plugin"))
             try:
-                request.user_prompt.append(Prompt(tip, name="beggar_tip_user", source="plugin"))
+                request.user_prompt.append(Prompt(tip, name="beggar_tip_user", source="plugin", persist=False))
             except Exception:
                 logger.debug("[beggar] user_prompt 注入失败\n" + traceback.format_exc())
         except Exception:
@@ -179,11 +218,12 @@ class DSTopupPlugin(BasePlugin):
                     self._last_sid = sid
             except Exception:
                 pass
-            res = await asyncio.to_thread(self._qr_core, amount)
+            res = await self._qr_with_reconcile(amount, sid)
             if not res.get("ok"):
                 return res.get("msg") or "出码失败"
 
             # 图由插件自己发，免得模型忘了贴 file 标签
+            sid = sid or self._last_sid
             sent = False
             if sid:
                 try:
@@ -220,14 +260,65 @@ class DSTopupPlugin(BasePlugin):
             logger.warning("[beggar] 发码异常\n" + traceback.format_exc())
             return "发码时出了岔子，" + traceback.format_exc().splitlines()[-1]
 
-    def _qr_core(self, amount: str) -> dict:
+    def _remember_orphan(self, res: dict):
+        """工具已被框架判定超时，但线程把单下成了 —— 补记进 orders，别留孤儿单。"""
+        oid = str(res.get("order_id") or "")
+        if not oid:
+            return
+
+        def _f(orders):
+            if any(o.get("order_id") == oid for o in orders):
+                return
+            orders.append({
+                "order_id": oid, "amount": str(res.get("amount") or ""),
+                "method": str(res.get("method") or ""), "created_at": int(time.time()),
+                "status": "CREATED", "url": str(res.get("url") or ""),
+                "delivered": False, "sid": str(res.get("sid") or ""), "orphan": True,
+            })
+
+        self._edit_orders(_f)
+
+    async def _qr_with_reconcile(self, amount: str, sid: str) -> dict:
+        """下单丢进线程跑；工具调用被框架超时取消时，线程却还会把单下完，
+        所以取消后要在回调里把结果补记下来，否则平台侧多一张没人知道的单。"""
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(None, self._qr_core, amount, sid)
+        state = {"aborted": False}
+
+        def _after(f):
+            if not state["aborted"]:
+                return
+            try:
+                res = f.result()
+            except Exception:
+                logger.warning("[beggar] 被取消的下单线程抛了异常\n" + traceback.format_exc())
+                return
+            if not isinstance(res, dict) or not res.get("ok"):
+                return
+            logger.warning(
+                f"[beggar] 工具已超时，但订单 {res.get('order_id')} 其实下成了"
+                f"（{res.get('amount')} 元），已补记，下次同金额会复用这张"
+            )
+            try:
+                self._remember_orphan(res)
+            except Exception:
+                logger.warning("[beggar] 补记孤儿单失败\n" + traceback.format_exc())
+
+        fut.add_done_callback(_after)
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            state["aborted"] = True
+            raise
+
+    def _qr_core(self, amount: str, sid: str = "") -> dict:
         allowed = self._amounts()
         amount = str(amount or "").strip()
         if not amount:
             if not allowed:
                 return {"ok": False, "msg": "配置里没有能用的金额档位，先去把档位填上喵"}
             amount = allowed[0]
-        if allowed and amount not in allowed:
+        if amount not in allowed:
             return {"ok": False, "msg": f"金额 {amount} 不在允许的档位里（可选：{' / '.join(allowed)}）"}
 
         if not dsup.state_read().get("token"):
@@ -236,7 +327,8 @@ class DSTopupPlugin(BasePlugin):
         # 有还没付的同金额旧单就复用，别又开一张让人犯迷糊
         reused = self._find_open_order(amount)
         if reused:
-            show = self._render(reused["url"], amount, reused["order_id"])
+            show = self._render(reused["url"], amount, reused["order_id"],
+                                reused.get("method") or "WECHAT")
             logger.info(f"[beggar] 复用未付单 {reused['order_id']}（{amount} 元）")
             return {"ok": True, "reused": True, "amount": amount,
                     "order_id": reused["order_id"], "png": show,
@@ -270,17 +362,16 @@ class DSTopupPlugin(BasePlugin):
         if not url:
             return {"ok": False, "msg": "下单回了话但没给支付链接：" + json.dumps(bd, ensure_ascii=False)[:300]}
 
-        show = self._render(url, amount, order_id or "")
+        show = self._render(url, amount, order_id or "", method)
 
         if self._cfg("save_orders", True):
             try:
-                orders = dsup.state_read().get("orders") or []
-                orders.append({
+                self._append_order({
                     "order_id": order_id, "amount": amount, "method": method,
                     "created_at": int(time.time()), "status": "CREATED",
                     "fallback": bool(bd.get("fallback")), "url": url, "delivered": False,
+                    "sid": sid,
                 })
-                dsup.state_write(orders=orders[-50:])
             except Exception:
                 logger.warning("[beggar] 记订单失败\n" + traceback.format_exc())
 
@@ -288,7 +379,7 @@ class DSTopupPlugin(BasePlugin):
         return {"ok": True, "amount": amount, "order_id": order_id,
                 "png": show, "url": url, "method": method}
 
-    def _render(self, url: str, amount: str, order_id: str) -> str:
+    def _render(self, url: str, amount: str, order_id: str, method: str = "WECHAT") -> str:
         """先画裸码，再套成海报；海报做不出来就发裸码。"""
         try:
             scale = int(self._cfg("qr_scale", 8))
@@ -312,18 +403,33 @@ class DSTopupPlugin(BasePlugin):
                 thanks=str(self._cfg("poster_thanks", "谢谢投喂喵～糖分已经收到了")),
                 title=str(self._cfg("poster_title", "给晴月投喂")),
                 tz_offset_hours=int(self._cfg("poster_tz_offset", 8)),
+                method=method,
             )
         except Exception:
             logger.warning("[beggar] 海报没做出来，退回裸码\n" + traceback.format_exc())
             return str(qr_png)
 
-    def _mark_delivered(self, order_id: str):
-        try:
+    def _edit_orders(self, fn):
+        """在锁里做 orders 的读-改-写；fn(orders) 就地改。"""
+        with _STATE_LOCK:
+            st = dsup.state_read()
+            orders = st.get("orders") or []
+            fn(orders)
+            dsup.state_write(orders=orders[-50:])
+
+    def _append_order(self, order: dict):
+        with _STATE_LOCK:
             orders = dsup.state_read().get("orders") or []
+            orders.append(order)
+            dsup.state_write(orders=orders[-50:])
+
+    def _mark_delivered(self, order_id: str):
+        def _f(orders):
             for o in orders:
                 if o.get("order_id") == order_id:
                     o["delivered"] = True
-            dsup.state_write(orders=orders[-50:])
+        try:
+            self._edit_orders(_f)
         except Exception:
             pass
 
@@ -347,39 +453,154 @@ class DSTopupPlugin(BasePlugin):
                 self._mark(o["order_id"], stt)
         return None
 
-    # ── 旁路：外部出码后由插件发图并盯单 ──────────────────
+    # ── 旁路：外部脚本投递订单，由插件发图并盯单 ──────────
+    #
+    # 旧版是「往 data/temp/beggar_pending 丢个 JSON 就行」，三个问题：
+    #   1. data/temp 是所有组件共用的临时目录，而且正被 AsyncTempMonitor 当垃圾定时清掉；
+    #   2. job 里的 sid 可以随便填 —— 任何能写该目录的东西都能借 bot 的身份私信任意会话；
+    #   3. png 可以指向磁盘上任意图片 —— 等于一个任意文件读取/外发通道，text 也不限长。
+    # 现在改成：插件自己数据目录下的 outbox（0700）、要安装令牌、只投给 bot 见过的会话、
+    # 图片必须落在 outbox 或框架 temp 里并且校验文件魔数、文本截断。
+
+    _IMG_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"RIFF")
+    _OUTBOX_MAX_BYTES = 8 * 1024 * 1024
+    _OUTBOX_MAX_TEXT = 500
+
+    def _outbox_token(self) -> str:
+        """安装级令牌，首次使用时生成并和 token 一起存进 token.json（0600）。"""
+        try:
+            tok = str(dsup.state_read().get("outbox_token") or "")
+        except Exception:
+            tok = ""
+        if not tok:
+            tok = uuid.uuid4().hex + uuid.uuid4().hex[:8]
+            try:
+                dsup.state_write(outbox_token=tok)
+            except Exception:
+                logger.warning("[beggar] outbox 令牌落盘失败\n" + traceback.format_exc())
+        return tok
+
+    def _outbox_sids(self) -> set[str]:
+        allow = set(self._known_sids)
+        n = str(self._cfg("notify_session", "") or "").strip()
+        if n:
+            allow.add(n)
+        return allow
+
+    def _check_outbox_png(self, raw: str) -> str:
+        """只接受 outbox / 框架 temp 内的、真的是图片的文件。"""
+        if not raw:
+            return ""
+        try:
+            p = Path(raw).resolve()
+        except Exception:
+            return ""
+        roots = []
+        for r in (OUTBOX_DIR, TEMP_DIR):
+            try:
+                roots.append(Path(r).resolve())
+            except Exception:
+                pass
+        if not any(p.is_relative_to(r) for r in roots):
+            logger.warning(f"[beggar] outbox 图片不在允许目录内，已忽略：{raw}")
+            return ""
+        if not p.is_file():
+            return ""
+        try:
+            if p.stat().st_size > self._OUTBOX_MAX_BYTES:
+                logger.warning(f"[beggar] outbox 图片超过 8MB，已忽略：{raw}")
+                return ""
+            with p.open("rb") as fh:
+                head = fh.read(16)
+        except OSError:
+            return ""
+        if not any(head.startswith(m) for m in self._IMG_MAGIC):
+            logger.warning(f"[beggar] outbox 图片不是识别得到的格式，已忽略：{raw}")
+            return ""
+        return str(p)
+
+    def _check_outbox_job(self, job) -> tuple[bool, str, dict]:
+        """校验并归一化一条投递；返回 (ok, 原因, 归一化后的任务)。"""
+        if not isinstance(job, dict):
+            return False, "不是 JSON 对象", {}
+        want = str(self._ob_token or "")
+        if not want:
+            # 令牌没生出来（比如数据目录不可写）就整条禁用，不能退化成「谁都能投」
+            return False, "插件没有可用令牌，旁路已禁用", {}
+        if not hmac.compare_digest(str(job.get("token") or ""), want):
+            return False, "令牌不对", {}
+
+        sid = str(job.get("sid") or "").strip() or self._last_sid
+        if sid and sid not in self._outbox_sids() and not self._cfg("outbox_allow_any_sid", False):
+            # 这条是重点：不让旁路变成「给任意会话发消息」的开关
+            return False, f"目标会话 {sid} 不在白名单（先让那个会话说句话，或开 outbox_allow_any_sid）", {}
+
+        text = str(job.get("text") or "").strip()
+        if len(text) > self._OUTBOX_MAX_TEXT:
+            text = text[: self._OUTBOX_MAX_TEXT]
+        amount = str(job.get("amount") or "").strip()
+        order_id = str(job.get("order_id") or "").strip()
+        if not text:
+            text = f"来啦，{amount} 元的码喵～扫完我马上报账"
+        return True, "", {
+            "sid": sid,
+            "text": text,
+            "png": self._check_outbox_png(str(job.get("png") or "")),
+            "amount": amount,
+            "order_id": order_id,
+        }
+
+    async def _handle_outbox_file(self, f: Path):
+        # 先改名占位，避免重启或两个实例时同一条被发两遍
+        tmp = f.with_suffix(f.suffix + ".work")
+        try:
+            os.replace(f, tmp)
+        except OSError:
+            return
+        try:
+            try:
+                job = json.loads(tmp.read_text(encoding="utf-8"))
+            except Exception:
+                logger.warning(f"[beggar] outbox 里的 {f.name} 不是合法 JSON，丢弃")
+                return
+            ok, why, t = self._check_outbox_job(job)
+            if not ok:
+                logger.warning(f"[beggar] outbox 的 {f.name} 被拒：{why}")
+                return
+            chain = [Text(t["text"])]
+            if t["png"]:
+                chain.append(Image(t["png"]))
+            if t["sid"]:
+                try:
+                    await self.ctx.send_message_chain(
+                        session=t["sid"], chain=MessageChain(chain)
+                    )
+                except Exception:
+                    logger.warning("[beggar] 旁路发图失败\n" + traceback.format_exc())
+                    return
+            if t["order_id"] and self._cfg("auto_report", True):
+                task = asyncio.create_task(self._watch(t["order_id"], t["amount"], t["sid"]))
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    async def _drain_outbox(self) -> int:
+        """扫一遍 outbox，返回处理过的条数。"""
+        if not OUTBOX_DIR.exists():
+            return 0
+        n = 0
+        for f in sorted(OUTBOX_DIR.glob("*.json"))[:20]:
+            await self._handle_outbox_file(f)
+            n += 1
+        return n
 
     async def _pending_loop(self):
-        """每 3 秒看一次待发订单，发成消息再开始盯单。"""
+        """每 3 秒扫一次 outbox。"""
         while True:
             try:
                 await asyncio.sleep(3)
-                if not PENDING_DIR.exists():
-                    continue
-                for f in sorted(PENDING_DIR.glob("*.json")):
-                    try:
-                        job = json.loads(f.read_text(encoding="utf-8"))
-                    except Exception:
-                        f.unlink(missing_ok=True)
-                        continue
-                    sid = str(job.get("sid") or self._last_sid or "")
-                    png = str(job.get("png") or "")
-                    amount = str(job.get("amount") or "")
-                    order_id = str(job.get("order_id") or "")
-                    text = str(job.get("text") or f"来啦，{amount} 元的码喵～扫完我马上报账")
-                    chain = [Text(text)]
-                    if png and Path(png).exists():
-                        chain.append(Image(png))
-                    if sid:
-                        try:
-                            await self.ctx.send_message_chain(session=sid, chain=MessageChain(chain))
-                        except Exception:
-                            logger.warning("[beggar] 旁路发图失败\n" + traceback.format_exc())
-                    f.unlink(missing_ok=True)
-                    if order_id and self._cfg("auto_report", True):
-                        t = asyncio.create_task(self._watch(order_id, amount, sid))
-                        self._tasks.add(t)
-                        t.add_done_callback(self._tasks.discard)
+                await self._drain_outbox()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -393,17 +614,27 @@ class DSTopupPlugin(BasePlugin):
         deadline = time.time() + timeout
         logger.info(f"[beggar] 开始盯单 {order_id}（{amount} 元，最多 {timeout} 秒）")
         while time.time() < deadline:
-            await asyncio.sleep(interval)
             try:
                 s, p = await asyncio.to_thread(
                     dsup.call_auth, "POST", f"/api/v1/payments/{order_id}/capture"
                 )
                 ok, bc, bd, msg = dsup._biz(s, p)
+                if bc == 2:
+                    # 订单不属于当前登录用户：前端遇到这个码是立刻停轮询，这里也别干等到超时
+                    logger.warning(f"[beggar] 订单 {order_id} 不属于当前账号（code 2），停止盯单")
+                    self._mark(order_id, "UNKNOWN")
+                    return
             except Exception:
                 logger.debug("[beggar] 查单异常\n" + traceback.format_exc())
+                await asyncio.sleep(interval)
                 continue
             order = ((bd or {}).get("order") or {}) if ok else {}
             state = str(order.get("status") or "")
+            if state == "SUCCESS" and not order.get("paid_at"):
+                # DeepSeek 的 SUCCESS 有三种：微信/支付宝真到账、PayPal 在途单被后端提前标成功、
+                # 赠金券激活。只有 paid_at 有值才是钱真进了罐子，其余都是假信号
+                logger.info(f"[beggar] 订单 {order_id} 标了 SUCCESS 但没 paid_at，继续等")
+                state = ""
             if state == "SUCCESS":
                 bal = await self._balance_text()
                 tail = f"，账上现在 {bal}" if bal else ""
@@ -425,6 +656,7 @@ class DSTopupPlugin(BasePlugin):
                 logger.info(f"[beggar] 订单 {order_id} 状态 {state}")
                 self._mark(order_id, state)
                 return
+            await asyncio.sleep(interval)
         if not self._cfg("silent_expire", True):
             await self._notify(
                 sid,
@@ -435,13 +667,13 @@ class DSTopupPlugin(BasePlugin):
         logger.info(f"[beggar] 订单 {order_id} 超时未付")
 
     def _mark(self, order_id: str, state: str):
-        try:
-            orders = dsup.state_read().get("orders") or []
+        def _f(orders):
             for o in orders:
                 if o.get("order_id") == order_id:
                     o["status"] = state
                     o["checked_at"] = int(time.time())
-            dsup.state_write(orders=orders[-50:])
+        try:
+            self._edit_orders(_f)
         except Exception:
             pass
 
@@ -495,8 +727,17 @@ class DSTopupPlugin(BasePlugin):
             logger.warning("[beggar] 登录异常\n" + traceback.format_exc())
             return "登录时出了岔子，" + traceback.format_exc().splitlines()[-1]
 
+    # 数美对同一手机号的发码频次很敏感，短时间内反复发会把号码标成高风险，留个冷却
+    _SMS_COOLDOWN = 300
+    _last_sms_at = 0.0
+
     def _login_sync(self, code: str) -> str:
         code = str(code or "").strip()
+        st0 = dsup.state_read()
+        if not code and st0.get("token"):
+            who = st0.get("email") or "已存 token"
+            return "已经登录着了（" + str(who) + "），不用再登一次；token 要是过期了我自己会提示"
+
         email = str(self._cfg("email", "")).strip()
         password = str(self._cfg("password", "")).strip()
         mobile = str(self._cfg("mobile", "")).strip()
@@ -507,6 +748,10 @@ class DSTopupPlugin(BasePlugin):
                 return "配置里没填手机号，验证码登录走不通"
             out = dsup.sms_login(mobile, code, area_code=area)
             if out.get("ok"):
+                try:
+                    dsup.state_write(mobile=mobile, area_code=area)
+                except Exception:
+                    pass
                 logger.info(f"[beggar] 短信登录成功 user={out.get('user_id')}")
                 return f"登录成功喵｜手机尾号 {mobile[-4:]}｜token 已存好，可以发码了"
             logger.warning(f"[beggar] 短信登录失败 {out}")
@@ -518,12 +763,19 @@ class DSTopupPlugin(BasePlugin):
         if not email or not password:
             if not mobile:
                 return "配置里缺邮箱密码，也没有手机号，这条路走不通喵"
+            wait = self._SMS_COOLDOWN - (time.time() - DSTopupPlugin._last_sms_at)
+            if wait > 0:
+                return (
+                    f"刚发过一条短信，还差 {int(wait)} 秒才到冷却结束；"
+                    "要是没收到就把上一条的六位码给它带上 code 再调一次"
+                )
             try:
                 port = int(self._cfg("sms_port", 9222))
             except Exception:
                 port = 9222
             try:
                 dsup.sms_send(mobile, port=port, tries=4, verbose=False)
+                DSTopupPlugin._last_sms_at = time.time()
                 logger.info(f"[beggar] 已用浏览器发短信到 {mobile[-4:]}")
                 return (
                     f"账密用不上，我开了浏览器把短信发到 …{mobile[-4:]} 了。"
@@ -560,8 +812,10 @@ class DSTopupPlugin(BasePlugin):
         token = user.get("token")
         if not token:
             return "登录回了话但没给 token：" + json.dumps(bd, ensure_ascii=False)[:300]
+        # password 一并存下，token 过期时 dsup.call_auth 里的 _relogin 才能自动续；
+        # 不存的话每个工具都会在 token 到期那天开始报“没登录”，只能重新发短信
         dsup.state_write(
-            token=token, device_id=device_id, email=email,
+            token=token, device_id=device_id, email=email, password=password,
             user_id=user.get("id"), logged_in_at=int(time.time()),
         )
         logger.info(f"[beggar] 账密登录成功 user={user.get('id')}")

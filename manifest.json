@@ -1,10 +1,10 @@
 {
     "display_name": "要饭插件",
     "plugin_id": "beggar",
-    "version": "1.2.1",
+    "version": "1.2.2",
     "author": "CelestNya",
     "description": "给晴月的 DeepSeek 账号发充值二维码：配置里填账号密码和固定金额档位，两个工具搞定发码与登录（验证码在对话里向人索取）",
-    "core_version": ">=3.0.0",
+    "core_version": ">=3.0.0,<4.0.0",
     "tags": [
         "充值",
         "投喂",

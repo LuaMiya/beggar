@@ -23,6 +23,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import urllib.error
@@ -86,24 +87,31 @@ def call(method: str, path: str, body=None, token: str | None = None, timeout: i
 # --------------------------------------------------------------------------
 # 本地状态（token / 账密）
 # --------------------------------------------------------------------------
+# token.json 是读-改-写：下单线程（asyncio.to_thread）、盯单协程、登录流程会同时动它。
+# 同一进程内用这把可重入锁串起来；跨进程（起了两个 bot）没辙，那是文件格式本身的问题。
+_STATE_LOCK = threading.RLock()
+
+
 def state_read() -> dict:
-    try:
-        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    with _STATE_LOCK:
+        try:
+            with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
 
 
 def state_write(**kw) -> dict:
-    os.makedirs(CFG_DIR, exist_ok=True)
-    st = state_read()
-    st.update(kw)
-    tmp = TOKEN_FILE + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, TOKEN_FILE)
-    return st
+    with _STATE_LOCK:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        st = state_read()
+        st.update(kw)
+        tmp = TOKEN_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, TOKEN_FILE)
+        return st
 
 
 LOGIN_HINT = {

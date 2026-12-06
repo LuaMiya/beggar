@@ -134,5 +134,11 @@
         "name": "记录订单",
         "default": true,
         "hint": "把下过的单存进插件数据目录，方便事后对账"
+    },
+    "outbox_allow_any_sid": {
+        "type": "switch",
+        "name": "旁路允许任意会话",
+        "default": false,
+        "hint": "关着时旁路只能投给 bot 最近说过话的会话（群里要 @ 过）；打开才允许指定任意 SID，开之前先想清楚"
     }
 }
