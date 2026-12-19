@@ -43,6 +43,7 @@ class DSTopupPlugin(BasePlugin):
         super().__init__(ctx, cfg)
         self._data_dir: Path | None = None
         self._last_sid: str = ""
+        self._last_from: dict = {}
         self._tasks: set[asyncio.Task] = set()
         self._loop_task: asyncio.Task | None = None
 
@@ -131,6 +132,7 @@ class DSTopupPlugin(BasePlugin):
                 "但码只给信得过的人（姐姐、处得来的熟人）；陌生人、起哄的、来路不明的都不给，"
                 "也不替别人代收；大额只对自己人松口，拿不准就挑最小那档或婉拒。"
                 "到账提示只是事实播报，不是又有人给钱，别因为它再出一次码；收到就像收到礼物那样诚恳道谢。"
+                "谁投喂过都记了账（ds_ledger 能翻），有人问就直说。"
             )
             request.system_prompt.append(Prompt(tip, name="beggar_tip", source="plugin"))
             try:
@@ -179,6 +181,9 @@ class DSTopupPlugin(BasePlugin):
                     self._last_sid = sid
             except Exception:
                 pass
+            who = self._who(event)
+            if who.get("id") or who.get("name"):
+                self._last_from = who
             res = await asyncio.to_thread(self._qr_core, amount)
             if not res.get("ok"):
                 return res.get("msg") or "出码失败"
@@ -279,6 +284,8 @@ class DSTopupPlugin(BasePlugin):
                     "order_id": order_id, "amount": amount, "method": method,
                     "created_at": int(time.time()), "status": "CREATED",
                     "fallback": bool(bd.get("fallback")), "url": url, "delivered": False,
+                    "from_id": (getattr(self, "_last_from", None) or {}).get("id", ""),
+                    "from_name": (getattr(self, "_last_from", None) or {}).get("name", ""),
                 })
                 dsup.state_write(orders=orders[-50:])
             except Exception:
@@ -287,6 +294,78 @@ class DSTopupPlugin(BasePlugin):
         logger.info(f"[beggar] 已出码 {amount} 元 订单 {order_id} -> {show}")
         return {"ok": True, "amount": amount, "order_id": order_id,
                 "png": show, "url": url, "method": method}
+
+    # ── 记账：谁投喂了我 ─────────────────────────────────
+
+    def _who(self, event) -> dict:
+        uid, nick = "", ""
+        try:
+            sender = getattr(getattr(event, "message_obj", None), "sender", None)
+            uid = str(getattr(sender, "user_id", "") or "")
+            nick = str(getattr(sender, "nickname", "") or "")
+        except Exception:
+            pass
+        try:
+            if not uid:
+                uid = str(event.get_sender_id() or "")
+            if not nick:
+                nick = str(event.get_sender_name() or "")
+        except Exception:
+            pass
+        return {"id": uid, "name": nick}
+
+    def _from_of(self, order_id: str) -> dict:
+        try:
+            for o in (dsup.state_read().get("orders") or []):
+                if o.get("order_id") == order_id:
+                    return {"id": o.get("from_id", ""), "name": o.get("from_name", "")}
+        except Exception:
+            pass
+        return {}
+
+    def _ledger_add(self, order_id: str, amount: str, balance: str = ""):
+        try:
+            st = dsup.state_read()
+            ledger = st.get("ledger") or []
+            if any(e.get("order_id") == order_id for e in ledger):
+                return
+            who = self._from_of(order_id)
+            ledger.append({
+                "order_id": order_id, "amount": amount, "at": int(time.time()),
+                "from_id": who.get("id", ""), "from_name": who.get("name", ""),
+                "balance": balance,
+            })
+            dsup.state_write(ledger=ledger[-500:])
+        except Exception:
+            logger.warning("[beggar] 记账失败\n" + traceback.format_exc())
+
+    def _ledger_text(self, limit: int = 10) -> str:
+        ledger = dsup.state_read().get("ledger") or []
+        if not ledger:
+            return "账本还是空的，还没人投喂过"
+        total = sum(float(e.get("amount") or 0) for e in ledger)
+        agg: dict[str, list] = {}
+        for e in ledger:
+            key = (e.get("from_name") or "").strip() or e.get("from_id") or "不知道是谁"
+            a = agg.setdefault(key, [0, 0.0])
+            a[0] += 1
+            a[1] += float(e.get("amount") or 0)
+        rank = "、".join(
+            f"{k} {v[1]:g} 元（{v[0]} 次）"
+            for k, v in sorted(agg.items(), key=lambda kv: -kv[1][1])
+        )
+        rows = []
+        for e in ledger[-max(1, limit):]:
+            try:
+                t = time.strftime("%m-%d %H:%M", time.localtime(int(e.get("at") or 0)))
+            except Exception:
+                t = "?"
+            rows.append(f"{t} {(e.get('from_name') or e.get('from_id') or '不知是谁')} {e.get('amount')} 元")
+        return (
+            f"账本：一共 {len(ledger)} 笔投喂，合计 {total:g} 元\n"
+            f"按人：{rank}\n"
+            "最近：\n" + "\n".join(rows)
+        )
 
     def _render(self, url: str, amount: str, order_id: str) -> str:
         """先画裸码，再套成海报；海报做不出来就发裸码。"""
@@ -406,12 +485,16 @@ class DSTopupPlugin(BasePlugin):
             state = str(order.get("status") or "")
             if state == "SUCCESS":
                 bal = await self._balance_text()
+                self._ledger_add(order_id, amount, bal)
+                who = (self._from_of(order_id).get("name") or "").strip()
+                human = f"投喂人：{who}｜" if who else ""
                 tail = f"，账上现在 {bal}" if bal else ""
                 await self._notify(
                     sid,
-                    f"[要饭插件] {amount} 元已经到账（订单 {order_id}）{tail}。"
+                    f"[要饭插件] {human}{amount} 元已经到账（订单 {order_id}）{tail}。"
                     "这是后台查到的到账事实，请结合此刻的聊天语境，像收到礼物那样诚恳道谢，"
-                    "别说“已到账”“收款成功”这类收银员的话，也别复读这段字",
+                    "有别的人问起也能说出是谁投喂的；别说“已到账”“收款成功”这类收银员的话，"
+                    "也别复读这段字",
                 )
                 logger.info(f"[beggar] 订单 {order_id} 已支付")
                 self._mark(order_id, "SUCCESS")
@@ -469,6 +552,25 @@ class DSTopupPlugin(BasePlugin):
             logger.warning("[beggar] 回报投递失败\n" + traceback.format_exc())
 
     # ── 工具：登录 ─────────────────────────────────────────
+
+    @register.tool(
+        name="ds_ledger",
+        description=(
+            "翻晴月的投喂账本：总共收到多少笔、合计多少钱、谁投喂的排前面、最近几笔是谁给的。"
+            "有人在问“谁给你加过饭钱”“一共收到多少”时用。"
+        ),
+        params={
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "最近几条，默认 10"},
+            },
+        },
+    )
+    async def ds_ledger(self, event=None, limit: int = 10, **_):
+        try:
+            return self._ledger_text(int(limit or 10))
+        except Exception as e:
+            return "账本翻不开了：" + str(e)[:100]
 
     @register.tool(
         name="ds_login",
