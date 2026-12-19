@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import re
 import time
 import traceback
 import uuid
@@ -44,6 +45,7 @@ class DSTopupPlugin(BasePlugin):
         self._data_dir: Path | None = None
         self._last_sid: str = ""
         self._last_from: dict = {}
+        self._last_speakers: dict = {}
         self._tasks: set[asyncio.Task] = set()
         self._loop_task: asyncio.Task | None = None
 
@@ -101,13 +103,21 @@ class DSTopupPlugin(BasePlugin):
 
     @on.im_message(priority=Priority.LOW)
     async def _remember_session(self, event):
-        """记住最近说话的会话，出码后就往这儿报到账。"""
+        """记住最近说话的会话和这个人，出码后就往这儿报到账、记账。"""
         try:
             if getattr(event, "is_notice", False):
                 return
             sid = getattr(getattr(event, "session", None), "sid", None)
             if sid:
                 self._last_sid = sid
+                who = self._who(event)
+                if who.get("id") or who.get("name"):
+                    self._last_speakers[sid] = who
+                else:
+                    logger.info(
+                        f"[beggar] 认人诊断（im_message）：type={type(event).__name__} "
+                        f"attrs={[a for a in ('session','message_obj','get_sender_id','get_sender_name') if hasattr(event, a)]}"
+                    )
         except Exception:
             pass
 
@@ -132,7 +142,8 @@ class DSTopupPlugin(BasePlugin):
                 "但码只给信得过的人（姐姐、处得来的熟人）；陌生人、起哄的、来路不明的都不给，"
                 "也不替别人代收；大额只对自己人松口，拿不准就挑最小那档或婉拒。"
                 "到账提示只是事实播报，不是又有人给钱，别因为它再出一次码；收到就像收到礼物那样诚恳道谢。"
-                "谁投喂过都记了账（ds_ledger 能翻），有人问就直说。"
+                "谁投喂过都记了账（ds_ledger 能翻），有人问就直说；"
+                "调 ds_topup_qr 时记得把发起人的昵称填进 from_user（知道 QQ 就一起写）。"
             )
             request.system_prompt.append(Prompt(tip, name="beggar_tip", source="plugin"))
             try:
@@ -168,10 +179,14 @@ class DSTopupPlugin(BasePlugin):
                     "type": "string",
                     "description": "充值金额，必须是配置里的固定档位，例如 10；留空用第一档",
                 },
+                "from_user": {
+                    "type": "string",
+                    "description": "发起投喂的人：写昵称，知道 QQ 号就一起写上（例如 晴天天天 2263130787）；看当前对话里是谁开的口，别瞎填",
+                },
             },
         },
     )
-    async def ds_topup_qr(self, event=None, amount: str = "", **_):
+    async def ds_topup_qr(self, event=None, amount: str = "", from_user: str = "", **_):
         try:
             # 框架会把消息事件当第一个位置参数传进来，顺手记下会话
             sid = ""
@@ -181,9 +196,26 @@ class DSTopupPlugin(BasePlugin):
                     self._last_sid = sid
             except Exception:
                 pass
-            who = self._who(event)
+            who = {}
+            fu = (from_user or "").strip()
+            if fu:
+                num = re.search(r"\d{5,}", fu)
+                name = re.sub(r"[\(\（]?\s*\d{5,}\s*[\)\）]?", "", fu).strip()
+                who = {"id": num.group(0) if num else "", "name": name or fu}
+            if not (who.get("id") or who.get("name")):
+                who = self._who(event)
+            if not (who.get("id") or who.get("name")):
+                # 工具调用的 event 有时候不带发话人，退回最近在这个会话说过话的人
+                who = (getattr(self, "_last_speakers", {}) or {}).get(sid) or {}
+                logger.info(f"[beggar] 认人兜底：sid={sid} -> {who}")
+            if not (who.get("id") or who.get("name")) and ":dm:" in (sid or ""):
+                who = {"id": sid.rsplit(":", 1)[-1], "name": ""}
             if who.get("id") or who.get("name"):
                 self._last_from = who
+            logger.info(
+                f"[beggar] 出码认人：type={type(event).__name__} who={who} "
+                f"attrs={[a for a in ('session','message_obj','get_sender_id','user_id') if hasattr(event, a)]}"
+            )
             res = await asyncio.to_thread(self._qr_core, amount)
             if not res.get("ok"):
                 return res.get("msg") or "出码失败"
